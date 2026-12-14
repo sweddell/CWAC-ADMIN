@@ -12,7 +12,7 @@ ExecStart=/opt/cwac-admin/.venv/bin/gunicorn \
     --workers 1 \
     --threads 4 \
     --preload \
-    --bind 0.0.0.0:5100 \
+    --bind 127.0.0.1:5100 \
     --timeout 120 \
     --access-logfile /opt/cwac-admin/logs/gunicorn-access.log \
     --error-logfile /opt/cwac-admin/logs/gunicorn-error.log \
