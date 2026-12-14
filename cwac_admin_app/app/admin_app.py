@@ -60,10 +60,16 @@ app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(hours=24)
 app.config['SESSION_COOKIE_NAME'] = 'cwac_admin_session_v2'  # Unique — avoids conflicts with other Flask apps on the same host
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['SESSION_COOKIE_SECURE'] = False  # Allow HTTP for localhost
+# Secure cookies in production; set SESSION_COOKIE_SECURE=0 for plain-HTTP local use
+_COOKIE_SECURE = os.environ.get('SESSION_COOKIE_SECURE', '0' if _FLASK_DEBUG else '1') == '1'
+app.config['SESSION_COOKIE_SECURE'] = _COOKIE_SECURE
+app.config['REMEMBER_COOKIE_SECURE'] = _COOKIE_SECURE
+app.config['REMEMBER_COOKIE_HTTPONLY'] = True
 app.config['SESSION_REFRESH_EACH_REQUEST'] = True  # Keep session alive
 app.config['REMEMBER_COOKIE_DURATION'] = timedelta(days=7)
-CORS(app, supports_credentials=True)
+# Only the public contact endpoint is called cross-origin (civica11y.com enquiry form)
+_CORS_ORIGINS = [o.strip() for o in os.environ.get('CORS_ORIGINS', 'https://civica11y.com,https://www.civica11y.com').split(',') if o.strip()]
+CORS(app, resources={r'/api/contact': {'origins': _CORS_ORIGINS}})
 
 # Initialize Flask-Login
 login_manager = LoginManager()
@@ -138,12 +144,13 @@ class User(UserMixin):
 def load_users():
     """Load users from JSON file"""
     if not USERS_FILE.exists():
-        # Create default admin user
+        # Create default admin user with a random password unless one is provided
+        _initial_password = os.environ.get('ADMIN_INITIAL_PASSWORD') or secrets.token_urlsafe(16)
         default_users = {
             'admin': {
                 'id': '1',
                 'username': 'admin',
-                'password_hash': generate_password_hash('admin', method='pbkdf2:sha256'),
+                'password_hash': generate_password_hash(_initial_password, method='pbkdf2:sha256'),
                 'is_admin': True,
                 'email': 'admin@cwac-admin.org',
                 'organization': 'CWAC-ADMIN',
@@ -154,7 +161,7 @@ def load_users():
         USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(USERS_FILE, 'w') as f:
             json.dump(default_users, f, indent=2)
-        print("⚠️  Default admin user created: username='admin', password='admin'")
+        print(f"⚠️  Default admin user created: username='admin', password='{_initial_password}'")
         print("⚠️  PLEASE CHANGE THE PASSWORD IMMEDIATELY!")
         return default_users
     
@@ -623,6 +630,43 @@ def run_scan_background(scan_id, config_file):
         if scan_id in ACTIVE_SCANS:
             del ACTIVE_SCANS[scan_id]
 
+# ======================== LOGIN THROTTLING ========================
+
+LOGIN_FAIL_WINDOW = 900   # seconds
+LOGIN_FAIL_MAX = 10       # failed password or 2FA attempts per window, per IP and per username
+LOGIN_FAILURES: Dict[str, List[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
+def client_ip():
+    """Client address. nginx sets X-Real-IP to $remote_addr; gunicorn only listens on loopback."""
+    return request.headers.get('X-Real-IP') or request.remote_addr or ''
+
+def _recent_failures(key, now):
+    return [t for t in LOGIN_FAILURES.get(key, []) if now - t < LOGIN_FAIL_WINDOW]
+
+def login_throttled(*keys):
+    now = time.time()
+    with _LOGIN_LOCK:
+        return any(len(_recent_failures(k, now)) >= LOGIN_FAIL_MAX for k in keys if k)
+
+def record_login_failure(*keys):
+    now = time.time()
+    with _LOGIN_LOCK:
+        for k in keys:
+            if k:
+                LOGIN_FAILURES[k] = _recent_failures(k, now) + [now]
+
+def clear_login_failures(*keys):
+    with _LOGIN_LOCK:
+        for k in keys:
+            LOGIN_FAILURES.pop(k, None)
+
+def safe_next(target):
+    """Only follow same-site relative redirects after login."""
+    if target and target.startswith('/') and not target.startswith('//') and '\\' not in target:
+        return target
+    return None
+
 # ======================== ROUTES ========================
 
 @app.route('/login', methods=['GET', 'POST'])
@@ -636,9 +680,15 @@ def login():
         password = request.form.get('password')
         remember = request.form.get('remember', False)
         
+        ip_key, user_key = f'ip:{client_ip()}', f'user:{(username or "").lower()}'
+        if login_throttled(ip_key, user_key):
+            flash('Too many failed sign-in attempts. Please wait 15 minutes and try again.', 'danger')
+            return render_template('login.html'), 429
+
         user = get_user_by_username(username)
         
-        if user and check_password_hash(user.password_hash, password):
+        if user and password and check_password_hash(user.password_hash, password):
+            clear_login_failures(user_key)
             # Check user status
             if user.status == 'pending':
                 flash('Your account is pending approval. Please wait for an administrator to approve your registration.', 'warning')
@@ -647,16 +697,17 @@ def login():
             elif user.status == 'active':
                 if user.totp_enabled:
                     session['pending_2fa_user'] = user.username
-                    session['pending_2fa_next'] = request.args.get('next')
+                    session['pending_2fa_next'] = safe_next(request.args.get('next'))
                     return redirect(url_for('login_2fa'))
                 login_user(user, remember=True)  # Always remember
                 session.permanent = True  # Keep session alive
                 session.modified = True  # Mark session as modified
-                next_page = request.args.get('next')
+                next_page = safe_next(request.args.get('next'))
                 return redirect(next_page) if next_page else redirect(url_for('index'))
             else:
                 flash('Invalid account status. Please contact an administrator.', 'danger')
         else:
+            record_login_failure(ip_key, user_key)
             flash('Invalid username or password', 'danger')
     
     return render_template('login.html')
@@ -685,6 +736,12 @@ def login_2fa():
         return redirect(url_for('login'))
 
     if request.method == 'POST':
+        ip_key, user_key = f'ip:{client_ip()}', f'user:{pending_username.lower()}'
+        if login_throttled(ip_key, user_key):
+            session.pop('pending_2fa_user', None)
+            flash('Too many failed sign-in attempts. Please wait 15 minutes and try again.', 'danger')
+            return redirect(url_for('login'))
+
         user = get_user_by_username(pending_username)
         if not user:
             session.pop('pending_2fa_user', None)
@@ -711,13 +768,15 @@ def login_2fa():
                     break
 
         if verified:
+            clear_login_failures(user_key)
             session.pop('pending_2fa_user', None)
-            next_page = session.pop('pending_2fa_next', None)
+            next_page = safe_next(session.pop('pending_2fa_next', None))
             login_user(user, remember=True)
             session.permanent = True
             session.modified = True
             return redirect(next_page) if next_page else redirect(url_for('index'))
 
+        record_login_failure(ip_key, user_key)
         flash('Invalid authentication or recovery code', 'danger')
 
     return render_template('login_2fa.html')

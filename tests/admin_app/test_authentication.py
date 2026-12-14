@@ -214,3 +214,56 @@ class TestPasswordSecurity:
         cookies = response.headers.getlist('Set-Cookie')
         assert len(cookies) > 0
         assert any('session' in cookie.lower() for cookie in cookies)
+
+
+@pytest.mark.auth
+@pytest.mark.unit
+class TestLoginHardening:
+    """Brute-force throttling, safe redirects and CORS scope."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_failures(self):
+        import admin_app
+        admin_app.LOGIN_FAILURES.clear()
+        yield
+        admin_app.LOGIN_FAILURES.clear()
+
+    def test_repeated_failures_are_throttled(self, client):
+        import admin_app
+        for _ in range(admin_app.LOGIN_FAIL_MAX):
+            client.post('/login', data={'username': 'admin', 'password': 'wrong'})
+        response = client.post('/login', data={'username': 'admin', 'password': 'admin'})
+        assert response.status_code == 429
+
+    def test_throttle_is_per_ip_and_username(self, client):
+        import admin_app
+        for i in range(admin_app.LOGIN_FAIL_MAX):
+            client.post('/login', data={'username': f'nobody{i}', 'password': 'x'},
+                        headers={'X-Real-IP': '203.0.113.9'})
+        blocked = client.post('/login', data={'username': 'admin', 'password': 'admin'},
+                              headers={'X-Real-IP': '203.0.113.9'})
+        allowed = client.post('/login', data={'username': 'admin', 'password': 'admin'},
+                              headers={'X-Real-IP': '203.0.113.10'})
+        assert blocked.status_code == 429
+        assert allowed.status_code == 302
+
+    def test_external_next_is_ignored(self, client):
+        response = client.post('/login?next=https://evil.example/phish',
+                               data={'username': 'admin', 'password': 'admin'})
+        assert response.status_code == 302
+        assert 'evil.example' not in response.headers['Location']
+
+    def test_protocol_relative_next_is_ignored(self, client):
+        response = client.post('/login?next=//evil.example',
+                               data={'username': 'admin', 'password': 'admin'})
+        assert 'evil.example' not in response.headers['Location']
+
+    def test_relative_next_is_followed(self, client):
+        response = client.post('/login?next=/settings',
+                               data={'username': 'admin', 'password': 'admin'})
+        assert response.headers['Location'].endswith('/settings')
+
+    def test_cors_not_granted_to_other_origins(self, authenticated_client):
+        response = authenticated_client.get('/api/sites', headers={'Origin': 'https://evil.example'})
+        assert 'Access-Control-Allow-Origin' not in response.headers
+        assert 'Access-Control-Allow-Credentials' not in response.headers

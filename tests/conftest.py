@@ -19,6 +19,10 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / 'cwac_admin_app' / 'app'))
 sys.path.insert(0, str(PROJECT_ROOT / 'cwac'))
 
+# Fresh installs get a random admin password; tests log in as admin/admin over plain HTTP
+os.environ.setdefault('ADMIN_INITIAL_PASSWORD', 'admin')
+os.environ.setdefault('SESSION_COOKIE_SECURE', '0')
+
 
 @pytest.fixture(scope='session')
 def app():
@@ -30,6 +34,8 @@ def app():
         'WTF_CSRF_ENABLED': False,
         'SECRET_KEY': 'test-secret-key',
     })
+    import admin_app
+    admin_app.LOGIN_FAILURES.clear()
     
     yield flask_app
 
